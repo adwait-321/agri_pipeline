@@ -1,0 +1,89 @@
+name: Agri Data Pipeline
+
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Start date (dd/mm/yyyy) — leave blank for yesterday"
+        required: false
+        default: ""
+      end_date:
+        description: "End date (dd/mm/yyyy) — leave blank for yesterday"
+        required: false
+        default: ""
+      table_name:
+        description: "Target table name — leave blank for default"
+        required: false
+        default: ""
+
+env:
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  run-pipeline:
+    name: Fetch → TSV → Azure SQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install Microsoft ODBC Driver 18 for SQL Server
+        run: |
+          curl -sSL https://packages.microsoft.com/keys/microsoft.asc \
+            | sudo gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg
+          curl -sSL https://packages.microsoft.com/config/ubuntu/22.04/prod.list \
+            | sudo tee /etc/apt/sources.list.d/mssql-release.list > /dev/null
+          sudo apt-get update -qq
+          sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 unixodbc-dev
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve date range
+        id: dates
+        run: |
+          YESTERDAY=$(date -u -d "yesterday" +%d/%m/%Y)
+          START="${{ github.event.inputs.start_date }}"
+          END="${{ github.event.inputs.end_date }}"
+          TABLE="${{ github.event.inputs.table_name }}"
+          echo "start_date=${START:-$YESTERDAY}" >> "$GITHUB_OUTPUT"
+          echo "end_date=${END:-$YESTERDAY}" >> "$GITHUB_OUTPUT"
+          echo "table_name=${TABLE}" >> "$GITHUB_OUTPUT"
+          echo "Effective range: ${START:-$YESTERDAY} → ${END:-$YESTERDAY}"
+
+      - name: Run agri data pipeline
+        env:
+          DATA_GOV_API_KEY:   ${{ secrets.DATA_GOV_API_KEY }}
+          AZURE_SQL_SERVER:   ${{ secrets.AZURE_SQL_SERVER }}
+          AZURE_SQL_DATABASE: ${{ secrets.AZURE_SQL_DATABASE }}
+          AZURE_SQL_USER:     ${{ secrets.AZURE_SQL_USER }}
+          AZURE_SQL_PASSWORD: ${{ secrets.AZURE_SQL_PASSWORD }}
+          TABLE_NAME:         ${{ steps.dates.outputs.table_name || secrets.TABLE_NAME || 'mandi_prices_backup_rename' }}
+          START_DATE:         ${{ steps.dates.outputs.start_date }}
+          END_DATE:           ${{ steps.dates.outputs.end_date }}
+        run: python scripts/pipeline.py
+
+      - name: Upload TSV artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agri-tsv-${{ steps.dates.outputs.start_date }}-${{ steps.dates.outputs.end_date }}
+          path: "*.tsv"
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          echo "::error::Pipeline failed. Check logs above."
+          echo "::notice::TSV artifact (if any) is still uploaded for inspection."
