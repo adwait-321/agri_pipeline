@@ -57,9 +57,9 @@ TABLE_NAME    = os.environ.get("TABLE_NAME", "mandi_prices_backup_rename")
 
 LIMIT              = 2000
 MAX_RETRIES        = 5
-SLEEP_BETWEEN_REQS = 0.5      # seconds between paginated requests
-SLEEP_BETWEEN_DAYS = 1.0      # seconds between date iterations
-BATCH_INSERT_SIZE  = 500      # rows per INSERT batch to Azure SQL
+SLEEP_BETWEEN_REQS = 0.5
+SLEEP_BETWEEN_DAYS = 1.0
+BATCH_INSERT_SIZE  = 2000     # increased from 500
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +115,7 @@ def fetch_day(session: requests.Session, date_str: str) -> pd.DataFrame:
 
                 offset += LIMIT
                 time.sleep(SLEEP_BETWEEN_REQS)
-                break  # success — exit retry loop
+                break
 
             except requests.exceptions.ReadTimeout:
                 wait = 8 * attempt
@@ -133,7 +133,6 @@ def fetch_day(session: requests.Session, date_str: str) -> pd.DataFrame:
         else:
             raise RuntimeError(f"Exhausted retries fetching {date_str} at offset {offset}")
 
-    # unreachable — loop exits via return inside while
     return pd.DataFrame()
 
 
@@ -152,11 +151,11 @@ def get_connection() -> pyodbc.Connection:
         "TrustServerCertificate=no;"
         "Connection Timeout=30;"
     )
-    return pyodbc.connect(conn_str, autocommit=False)
+    conn = pyodbc.connect(conn_str, autocommit=False)
+    return conn
 
 
 def ensure_table(conn: pyodbc.Connection, df: pd.DataFrame) -> None:
-    """Create table if it does not exist, inferring columns from the DataFrame."""
     cols_sql = ",\n    ".join(
         f"[{col}] NVARCHAR(500)" for col in df.columns
     )
@@ -184,16 +183,16 @@ def insert_rows(conn: pyodbc.Connection, df: pd.DataFrame) -> int:
     if df.empty:
         return 0
 
-    cols      = list(df.columns)
-    col_list  = ", ".join(f"[{c}]" for c in cols)
+    cols         = list(df.columns)
+    col_list     = ", ".join(f"[{c}]" for c in cols)
     placeholders = ", ".join("?" * len(cols))
-    sql       = f"INSERT INTO [dbo].[{TABLE_NAME}] ({col_list}) VALUES ({placeholders})"
+    sql          = f"INSERT INTO [dbo].[{TABLE_NAME}] ({col_list}) VALUES ({placeholders})"
 
-    # Replace NaN with None so pyodbc sends NULL
     df = df.where(pd.notnull(df), None)
 
     total = 0
     with conn.cursor() as cur:
+        cur.fast_executemany = True          # 10-100x faster bulk inserts
         for start in range(0, len(df), BATCH_INSERT_SIZE):
             batch = df.iloc[start : start + BATCH_INSERT_SIZE]
             rows  = [tuple(r) for r in batch.itertuples(index=False, name=None)]
@@ -206,7 +205,7 @@ def insert_rows(conn: pyodbc.Connection, df: pd.DataFrame) -> int:
 
 
 # ---------------------------------------------------------------------------
-# TSV helper — written to stdout / artifact for inspection
+# TSV helper
 # ---------------------------------------------------------------------------
 def df_to_tsv(df: pd.DataFrame) -> str:
     buf = io.StringIO()
@@ -239,7 +238,6 @@ def main() -> None:
     all_frames: list[pd.DataFrame] = []
     current_dt = start_dt
 
-    # ---------- fetch loop ----------
     while current_dt <= end_dt:
         date_str = current_dt.strftime(DATE_FMT)
         log.info("Fetching %s ...", date_str)
@@ -269,12 +267,10 @@ def main() -> None:
     log.info(SEP)
     log.info("Total rows (deduplicated): %d", len(full_df))
 
-    # ---------- TSV output (saved as GitHub Actions artifact) ----------
     tsv_path = f"agri_data_{start_str.replace('/', '')}_{end_str.replace('/', '')}.tsv"
     full_df.to_csv(tsv_path, sep="\t", index=False)
     log.info("TSV written: %s  (%d rows)", tsv_path, len(full_df))
 
-    # ---------- Azure SQL load ----------
     log.info("Connecting to Azure SQL: %s / %s", SQL_SERVER, SQL_DATABASE)
     try:
         conn = get_connection()
