@@ -42,19 +42,18 @@ jobs:
       - name: Resolve date range
         id: dates
         run: |
-          YESTERDAY=$(date -u -d "yesterday" +%d-%m-%Y)
+          YESTERDAY=$(date -u -d "yesterday" +%d/%m/%Y)
           START="${{ github.event.inputs.start_date }}"
           END="${{ github.event.inputs.end_date }}"
           TABLE="${{ github.event.inputs.table_name }}"
-          START_SAFE="${START//\//-}"
-          END_SAFE="${END//\//-}"
-          YESTERDAY_SAFE="${YESTERDAY//\//-}"
-          echo "start_date=${START:-$YESTERDAY}" >> "$GITHUB_OUTPUT"
-          echo "end_date=${END:-$YESTERDAY}" >> "$GITHUB_OUTPUT"
-          echo "start_safe=${START_SAFE:-$YESTERDAY_SAFE}" >> "$GITHUB_OUTPUT"
-          echo "end_safe=${END_SAFE:-$YESTERDAY_SAFE}" >> "$GITHUB_OUTPUT"
+          EFFECTIVE_START="${START:-$YESTERDAY}"
+          EFFECTIVE_END="${END:-$YESTERDAY}"
+          echo "start_date=${EFFECTIVE_START}" >> "$GITHUB_OUTPUT"
+          echo "end_date=${EFFECTIVE_END}" >> "$GITHUB_OUTPUT"
+          echo "start_safe=${EFFECTIVE_START//\//-}" >> "$GITHUB_OUTPUT"
+          echo "end_safe=${EFFECTIVE_END//\//-}" >> "$GITHUB_OUTPUT"
           echo "table_name=${TABLE}" >> "$GITHUB_OUTPUT"
-          echo "Effective range: ${START:-$YESTERDAY} → ${END:-$YESTERDAY}"
+          echo "Effective range: ${EFFECTIVE_START} → ${EFFECTIVE_END}"
       - name: Run agri data pipeline
         env:
           DATA_GOV_API_KEY:   ${{ secrets.DATA_GOV_API_KEY }}
