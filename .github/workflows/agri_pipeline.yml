@@ -42,12 +42,17 @@ jobs:
       - name: Resolve date range
         id: dates
         run: |
-          YESTERDAY=$(date -u -d "yesterday" +%d/%m/%Y)
+          YESTERDAY=$(date -u -d "yesterday" +%d-%m-%Y)
           START="${{ github.event.inputs.start_date }}"
           END="${{ github.event.inputs.end_date }}"
           TABLE="${{ github.event.inputs.table_name }}"
+          START_SAFE="${START//\//-}"
+          END_SAFE="${END//\//-}"
+          YESTERDAY_SAFE="${YESTERDAY//\//-}"
           echo "start_date=${START:-$YESTERDAY}" >> "$GITHUB_OUTPUT"
           echo "end_date=${END:-$YESTERDAY}" >> "$GITHUB_OUTPUT"
+          echo "start_safe=${START_SAFE:-$YESTERDAY_SAFE}" >> "$GITHUB_OUTPUT"
+          echo "end_safe=${END_SAFE:-$YESTERDAY_SAFE}" >> "$GITHUB_OUTPUT"
           echo "table_name=${TABLE}" >> "$GITHUB_OUTPUT"
           echo "Effective range: ${START:-$YESTERDAY} → ${END:-$YESTERDAY}"
       - name: Run agri data pipeline
@@ -65,7 +70,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: agri-tsv-${{ steps.dates.outputs.start_date }}-${{ steps.dates.outputs.end_date }}
+          name: agri-tsv-${{ steps.dates.outputs.start_safe }}-${{ steps.dates.outputs.end_safe }}
           path: "*.tsv"
           retention-days: 30
           if-no-files-found: warn
