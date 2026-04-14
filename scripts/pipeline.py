@@ -171,6 +171,10 @@ def normalise_df(df: pd.DataFrame) -> pd.DataFrame:
     """
     df = df.copy()
 
+    # ---- normalise column names to lowercase (API returns Title_Case) -----
+    df.columns = df.columns.str.strip().str.lower()
+    log.info("Columns after normalisation: %s", df.columns.tolist())
+
     # ---- varchar columns: strip whitespace --------------------------------
     str_cols = [c for c in df.columns if c not in DECIMAL_COLS + DATE_COLS]
     for col in str_cols:
