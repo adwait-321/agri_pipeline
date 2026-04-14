@@ -59,7 +59,28 @@ LIMIT              = 2000
 MAX_RETRIES        = 5
 SLEEP_BETWEEN_REQS = 0.5
 SLEEP_BETWEEN_DAYS = 1.0
-BATCH_INSERT_SIZE  = 2000     # increased from 500
+BATCH_INSERT_SIZE  = 2000
+
+# ---------------------------------------------------------------------------
+# Schema — must match actual Azure SQL column types in mandi_prices_backup_rename
+# ---------------------------------------------------------------------------
+#   state           varchar(100)
+#   district        varchar(100)
+#   market          varchar(100)
+#   commodity       varchar(150)
+#   variety         varchar(100)
+#   grade           varchar(100)
+#   arrival_date    datetime
+#   min_price       decimal(10,2)
+#   max_price       decimal(10,2)
+#   modal_price     decimal(10,2)
+#   commodity_code  varchar(50)
+
+DECIMAL_COLS = ["min_price", "max_price", "modal_price"]
+DATE_COLS    = ["arrival_date"]
+
+# Sentinel bad values that should become NULL
+BAD_VALUES = {"", "N/A", "n/a", "-", "NULL", "null", "None", "none", "nan", "NaN", "NA"}
 
 
 # ---------------------------------------------------------------------------
@@ -137,6 +158,73 @@ def fetch_day(session: requests.Session, date_str: str) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
+# Schema normalisation
+# Converts API string values to the types expected by Azure SQL schema.
+# Must be called BEFORE insert_rows().
+# ---------------------------------------------------------------------------
+def normalise_df(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Coerce columns to match the Azure SQL schema:
+      - decimal(10,2) columns  → float  (None for unparseable values)
+      - datetime column        → 'YYYY-MM-DD HH:MM:SS' string  (None for bad dates)
+      - all other columns      → stripped strings
+    """
+    df = df.copy()
+
+    # ---- varchar columns: strip whitespace --------------------------------
+    str_cols = [c for c in df.columns if c not in DECIMAL_COLS + DATE_COLS]
+    for col in str_cols:
+        if col in df.columns:
+            df[col] = df[col].astype(str).str.strip().replace(BAD_VALUES, None)
+
+    # ---- decimal columns --------------------------------------------------
+    for col in DECIMAL_COLS:
+        if col not in df.columns:
+            log.warning("Expected decimal column '%s' not found in DataFrame.", col)
+            continue
+
+        original_non_null = df[col].notna().sum()
+
+        df[col] = (
+            df[col]
+            .astype(str)
+            .str.replace(",", "", regex=False)   # remove thousand separators
+            .str.strip()
+            .replace(BAD_VALUES, None)
+        )
+        df[col] = pd.to_numeric(df[col], errors="coerce")  # bad strings → NaN
+
+        coerced_to_null = original_non_null - df[col].notna().sum()
+        if coerced_to_null > 0:
+            log.warning("  Column '%s': %d value(s) could not be parsed as decimal → NULL",
+                        col, coerced_to_null)
+
+    # ---- datetime column --------------------------------------------------
+    for col in DATE_COLS:
+        if col not in df.columns:
+            log.warning("Expected date column '%s' not found in DataFrame.", col)
+            continue
+
+        parsed = pd.to_datetime(df[col], dayfirst=True, errors="coerce")
+        bad_dates = parsed.isna() & df[col].notna()
+        if bad_dates.sum() > 0:
+            log.warning("  Column '%s': %d value(s) could not be parsed as datetime → NULL",
+                        col, bad_dates.sum())
+            log.warning("  Sample bad values: %s", df.loc[bad_dates, col].unique()[:10].tolist())
+
+        # Format as SQL Server-compatible datetime string; NaT → None handled below
+        df[col] = parsed.dt.strftime("%Y-%m-%d %H:%M:%S")
+        df[col] = df[col].where(parsed.notna(), other=None)
+
+    log.info("Schema normalisation complete.")
+    log.info("  Decimal cols : %s", [c for c in DECIMAL_COLS if c in df.columns])
+    log.info("  Date cols    : %s", [c for c in DATE_COLS    if c in df.columns])
+    log.info("  NaN counts   :\n%s", df[DECIMAL_COLS + DATE_COLS].isna().sum().to_string())
+
+    return df
+
+
+# ---------------------------------------------------------------------------
 # Azure SQL helpers
 # ---------------------------------------------------------------------------
 def get_connection() -> pyodbc.Connection:
@@ -155,10 +243,12 @@ def get_connection() -> pyodbc.Connection:
     return conn
 
 
-def ensure_table(conn: pyodbc.Connection, df: pd.DataFrame) -> None:
-    cols_sql = ",\n    ".join(
-        f"[{col}] NVARCHAR(500)" for col in df.columns
-    )
+def ensure_table(conn: pyodbc.Connection) -> None:
+    """
+    Creates the table only if it does not already exist.
+    Column types match the production schema exactly — do NOT use NVARCHAR
+    for typed columns, as that causes implicit cast failures on INSERT.
+    """
     ddl = f"""
 IF NOT EXISTS (
     SELECT 1 FROM sys.objects
@@ -167,9 +257,19 @@ IF NOT EXISTS (
 )
 BEGIN
     CREATE TABLE [dbo].[{TABLE_NAME}] (
-        [id]          BIGINT IDENTITY(1,1) PRIMARY KEY,
-        [loaded_at]   DATETIME2 DEFAULT SYSUTCDATETIME(),
-        {cols_sql}
+        [id]             BIGINT IDENTITY(1,1) PRIMARY KEY,
+        [loaded_at]      DATETIME2 DEFAULT SYSUTCDATETIME(),
+        [state]          NVARCHAR(100)   NULL,
+        [district]       NVARCHAR(100)   NULL,
+        [market]         NVARCHAR(100)   NULL,
+        [commodity]      NVARCHAR(150)   NULL,
+        [variety]        NVARCHAR(100)   NULL,
+        [grade]          NVARCHAR(100)   NULL,
+        [arrival_date]   DATETIME        NULL,
+        [min_price]      DECIMAL(10,2)   NULL,
+        [max_price]      DECIMAL(10,2)   NULL,
+        [modal_price]    DECIMAL(10,2)   NULL,
+        [commodity_code] NVARCHAR(50)    NULL
     );
 END
 """
@@ -188,14 +288,23 @@ def insert_rows(conn: pyodbc.Connection, df: pd.DataFrame) -> int:
     placeholders = ", ".join("?" * len(cols))
     sql          = f"INSERT INTO [dbo].[{TABLE_NAME}] ({col_list}) VALUES ({placeholders})"
 
-    df = df.where(pd.notnull(df), None)
-
     total = 0
     with conn.cursor() as cur:
-        cur.fast_executemany = True          # 10-100x faster bulk inserts
+        cur.fast_executemany = True
         for start in range(0, len(df), BATCH_INSERT_SIZE):
             batch = df.iloc[start : start + BATCH_INSERT_SIZE]
-            rows  = [tuple(r) for r in batch.itertuples(index=False, name=None)]
+
+            # Convert each row to a tuple, replacing NaN/NaT/float('nan') with None.
+            # This is the safest way to pass NULL to pyodbc regardless of dtype.
+            rows = []
+            for r in batch.itertuples(index=False, name=None):
+                row = tuple(
+                    None if (v is None or (isinstance(v, float) and pd.isna(v)))
+                    else v
+                    for v in r
+                )
+                rows.append(row)
+
             cur.executemany(sql, rows)
             conn.commit()
             total += len(rows)
@@ -207,10 +316,8 @@ def insert_rows(conn: pyodbc.Connection, df: pd.DataFrame) -> int:
 # ---------------------------------------------------------------------------
 # TSV helper
 # ---------------------------------------------------------------------------
-def df_to_tsv(df: pd.DataFrame) -> str:
-    buf = io.StringIO()
-    df.to_csv(buf, sep="\t", index=False)
-    return buf.getvalue()
+def df_to_tsv(df: pd.DataFrame, path: str) -> None:
+    df.to_csv(path, sep="\t", index=False)
 
 
 # ---------------------------------------------------------------------------
@@ -262,15 +369,21 @@ def main() -> None:
         log.warning("No data fetched for the entire range. Exiting.")
         sys.exit(0)
 
+    # Combine and deduplicate
     full_df = pd.concat(all_frames, ignore_index=True)
     full_df = full_df.drop_duplicates()
     log.info(SEP)
     log.info("Total rows (deduplicated): %d", len(full_df))
 
+    # Write raw TSV (before type coercion, for audit trail)
     tsv_path = f"agri_data_{start_str.replace('/', '')}_{end_str.replace('/', '')}.tsv"
-    full_df.to_csv(tsv_path, sep="\t", index=False)
+    df_to_tsv(full_df, tsv_path)
     log.info("TSV written: %s  (%d rows)", tsv_path, len(full_df))
 
+    # Normalise types to match Azure SQL schema  ← fixes the 22018 cast error
+    full_df = normalise_df(full_df)
+
+    # Connect and load
     log.info("Connecting to Azure SQL: %s / %s", SQL_SERVER, SQL_DATABASE)
     try:
         conn = get_connection()
@@ -279,7 +392,7 @@ def main() -> None:
         sys.exit(1)
 
     try:
-        ensure_table(conn, full_df)
+        ensure_table(conn)
         inserted = insert_rows(conn, full_df)
         log.info(SEP)
         log.info("SUCCESS — %d rows inserted into [%s]", inserted, TABLE_NAME)
