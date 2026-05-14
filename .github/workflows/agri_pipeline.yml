@@ -1,15 +1,15 @@
 name: Agri Data Pipeline
 on:
   schedule:
-    - cron: "30 2 * * *"
+    - cron: "30 6 * * *"   # 06:30 UTC = 12:00 IST (API publishes today's data by then)
   workflow_dispatch:
     inputs:
       start_date:
-        description: "Start date (dd/mm/yyyy) — leave blank for yesterday"
+        description: "Start date (dd/mm/yyyy) — leave blank for today"
         required: false
         default: ""
       end_date:
-        description: "End date (dd/mm/yyyy) — leave blank for yesterday"
+        description: "End date (dd/mm/yyyy) — leave blank for today"
         required: false
         default: ""
       table_name:
@@ -42,12 +42,12 @@ jobs:
       - name: Resolve date range
         id: dates
         run: |
-          YESTERDAY=$(date -u -d "yesterday" +%d/%m/%Y)
+          TODAY=$(date -u +%d/%m/%Y)
           START="${{ github.event.inputs.start_date }}"
           END="${{ github.event.inputs.end_date }}"
           TABLE="${{ github.event.inputs.table_name }}"
-          EFFECTIVE_START="${START:-$YESTERDAY}"
-          EFFECTIVE_END="${END:-$YESTERDAY}"
+          EFFECTIVE_START="${START:-$TODAY}"
+          EFFECTIVE_END="${END:-$TODAY}"
           echo "start_date=${EFFECTIVE_START}" >> "$GITHUB_OUTPUT"
           echo "end_date=${EFFECTIVE_END}" >> "$GITHUB_OUTPUT"
           echo "start_safe=${EFFECTIVE_START//\//-}" >> "$GITHUB_OUTPUT"
