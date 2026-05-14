@@ -44,7 +44,7 @@ SEP = "=" * 70
 # Config — all values come from environment / GitHub secrets
 # ---------------------------------------------------------------------------
 API_KEY       = os.environ["DATA_GOV_API_KEY"]
-RESOURCE_ID   = "35985678-0d79-46b4-9ed6-6f13308a1d24"
+RESOURCE_ID   = "9ef84268-d588-465a-a308-a864a43d0070"
 BASE_URL      = f"https://api.data.gov.in/resource/{RESOURCE_ID}"
 DATE_FIELD    = "Arrival_Date"
 DATE_FMT      = "%d/%m/%Y"
