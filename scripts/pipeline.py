@@ -2,7 +2,7 @@
 Agri Data Cloud Pipeline
 ------------------------
 Fetches agricultural arrival data from data.gov.in API
-for a rolling window (yesterday by default, or a custom date range),
+for today (by default, or a custom date range),
 converts to TSV, and appends into Azure SQL.
 
 Environment variables required (set as GitHub Actions secrets):
@@ -13,8 +13,8 @@ Environment variables required (set as GitHub Actions secrets):
   AZURE_SQL_PASSWORD - SQL login password
 
 Optional overrides:
-  START_DATE  - dd/mm/yyyy  (defaults to yesterday)
-  END_DATE    - dd/mm/yyyy  (defaults to yesterday)
+  START_DATE  - dd/mm/yyyy  (defaults to today)
+  END_DATE    - dd/mm/yyyy  (defaults to today)
   TABLE_NAME  - target table (defaults to mandi_prices_backup_rename)
 """
 
@@ -74,7 +74,7 @@ BATCH_INSERT_SIZE  = 2000
 #   min_price       decimal(10,2)
 #   max_price       decimal(10,2)
 #   modal_price     decimal(10,2)
-#   commodity_code  varchar(50)
+#   commodity_code  varchar(50)     -- will always be NULL (removed from new API)
 
 DECIMAL_COLS = ["min_price", "max_price", "modal_price"]
 DATE_COLS    = ["arrival_date"]
@@ -85,11 +85,13 @@ BAD_VALUES = {"", "N/A", "n/a", "-", "NULL", "null", "None", "none", "nan", "NaN
 
 # ---------------------------------------------------------------------------
 # Date range resolution
+# API only serves today's data, so default to today (UTC).
+# Override via START_DATE / END_DATE env vars for backfills.
 # ---------------------------------------------------------------------------
 def resolve_dates() -> tuple[str, str]:
-    yesterday = (datetime.utcnow() - timedelta(days=1)).strftime(DATE_FMT)
-    start = os.environ.get("START_DATE", yesterday).strip()
-    end   = os.environ.get("END_DATE",   yesterday).strip()
+    today = datetime.utcnow().strftime(DATE_FMT)
+    start = os.environ.get("START_DATE", today).strip()
+    end   = os.environ.get("END_DATE",   today).strip()
     return start, end
 
 
@@ -159,29 +161,18 @@ def fetch_day(session: requests.Session, date_str: str) -> pd.DataFrame:
 
 # ---------------------------------------------------------------------------
 # Schema normalisation
-# Converts API string values to the types expected by Azure SQL schema.
-# Must be called BEFORE insert_rows().
 # ---------------------------------------------------------------------------
 def normalise_df(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Coerce columns to match the Azure SQL schema:
-      - decimal(10,2) columns  → float  (None for unparseable values)
-      - datetime column        → 'YYYY-MM-DD HH:MM:SS' string  (None for bad dates)
-      - all other columns      → stripped strings
-    """
     df = df.copy()
 
-    # ---- normalise column names to lowercase (API returns Title_Case) -----
     df.columns = df.columns.str.strip().str.lower()
     log.info("Columns after normalisation: %s", df.columns.tolist())
 
-    # ---- varchar columns: strip whitespace --------------------------------
     str_cols = [c for c in df.columns if c not in DECIMAL_COLS + DATE_COLS]
     for col in str_cols:
         if col in df.columns:
             df[col] = df[col].astype(str).str.strip().replace(BAD_VALUES, None)
 
-    # ---- decimal columns --------------------------------------------------
     for col in DECIMAL_COLS:
         if col not in df.columns:
             log.warning("Expected decimal column '%s' not found in DataFrame.", col)
@@ -192,18 +183,17 @@ def normalise_df(df: pd.DataFrame) -> pd.DataFrame:
         df[col] = (
             df[col]
             .astype(str)
-            .str.replace(",", "", regex=False)   # remove thousand separators
+            .str.replace(",", "", regex=False)
             .str.strip()
             .replace(BAD_VALUES, None)
         )
-        df[col] = pd.to_numeric(df[col], errors="coerce")  # bad strings → NaN
+        df[col] = pd.to_numeric(df[col], errors="coerce")
 
         coerced_to_null = original_non_null - df[col].notna().sum()
         if coerced_to_null > 0:
             log.warning("  Column '%s': %d value(s) could not be parsed as decimal → NULL",
                         col, coerced_to_null)
 
-    # ---- datetime column --------------------------------------------------
     for col in DATE_COLS:
         if col not in df.columns:
             log.warning("Expected date column '%s' not found in DataFrame.", col)
@@ -216,7 +206,6 @@ def normalise_df(df: pd.DataFrame) -> pd.DataFrame:
                         col, bad_dates.sum())
             log.warning("  Sample bad values: %s", df.loc[bad_dates, col].unique()[:10].tolist())
 
-        # Format as SQL Server-compatible datetime string; NaT → None handled below
         df[col] = parsed.dt.strftime("%Y-%m-%d %H:%M:%S")
         df[col] = df[col].where(parsed.notna(), other=None)
 
@@ -248,11 +237,6 @@ def get_connection() -> pyodbc.Connection:
 
 
 def ensure_table(conn: pyodbc.Connection) -> None:
-    """
-    Creates the table only if it does not already exist.
-    Column types match the production schema exactly — do NOT use NVARCHAR
-    for typed columns, as that causes implicit cast failures on INSERT.
-    """
     ddl = f"""
 IF NOT EXISTS (
     SELECT 1 FROM sys.objects
@@ -283,6 +267,26 @@ END
     log.info("Table [%s] verified / created.", TABLE_NAME)
 
 
+def delete_existing_dates(conn: pyodbc.Connection, start_dt: datetime, end_dt: datetime) -> None:
+    """
+    Delete all rows in the table whose arrival_date falls within [start_dt, end_dt].
+    This prevents duplicates when the pipeline is re-run for the same date(s).
+    """
+    sql = f"""
+        DELETE FROM [dbo].[{TABLE_NAME}]
+        WHERE CAST(arrival_date AS DATE) BETWEEN ? AND ?
+    """
+    start_sql = start_dt.strftime("%Y-%m-%d")
+    end_sql   = end_dt.strftime("%Y-%m-%d")
+
+    with conn.cursor() as cur:
+        cur.execute(sql, start_sql, end_sql)
+        deleted = cur.rowcount
+    conn.commit()
+    log.info("Pre-insert cleanup: deleted %d existing row(s) for %s → %s",
+             deleted, start_sql, end_sql)
+
+
 def insert_rows(conn: pyodbc.Connection, df: pd.DataFrame) -> int:
     if df.empty:
         return 0
@@ -298,8 +302,6 @@ def insert_rows(conn: pyodbc.Connection, df: pd.DataFrame) -> int:
         for start in range(0, len(df), BATCH_INSERT_SIZE):
             batch = df.iloc[start : start + BATCH_INSERT_SIZE]
 
-            # Convert each row to a tuple, replacing NaN/NaT/float('nan') with None.
-            # This is the safest way to pass NULL to pyodbc regardless of dtype.
             rows = []
             for r in batch.itertuples(index=False, name=None):
                 row = tuple(
@@ -384,7 +386,7 @@ def main() -> None:
     df_to_tsv(full_df, tsv_path)
     log.info("TSV written: %s  (%d rows)", tsv_path, len(full_df))
 
-    # Normalise types to match Azure SQL schema  ← fixes the 22018 cast error
+    # Normalise types to match Azure SQL schema
     full_df = normalise_df(full_df)
 
     # Connect and load
@@ -397,6 +399,7 @@ def main() -> None:
 
     try:
         ensure_table(conn)
+        delete_existing_dates(conn, start_dt, end_dt)   # idempotent re-runs
         inserted = insert_rows(conn, full_df)
         log.info(SEP)
         log.info("SUCCESS — %d rows inserted into [%s]", inserted, TABLE_NAME)
